@@ -37,11 +37,7 @@ import SwiftUI
     guard changeCount != board.changeCount else { return }
     changeCount = board.changeCount
     let defaults = UserDefaults.standard
-    guard !defaults.bool(forKey: "clips.paused"),
-      !(board.types ?? []).contains(where: {
-        ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType"].contains($0.rawValue)
-      })
-    else { return }
+    guard !defaults.bool(forKey: "clips.paused") else { return }
     let exclusions =
       defaults.string(forKey: "clips.excluded")?.split(separator: ",").map {
         $0.trimmingCharacters(in: .whitespaces)
@@ -50,25 +46,12 @@ import SwiftUI
     {
       return
     }
-    let kind: String
-    let data: Data
-    if let png = board.data(forType: .png) {
-      kind = "image"
-      data = png
-    } else if let tiff = board.data(forType: .tiff), let image = NSBitmapImageRep(data: tiff),
-      let png = image.representation(using: .png, properties: [:])
-    {
-      kind = "image"
-      data = png
-    } else if let string = board.string(forType: .string), !string.isEmpty {
-      kind = "text"
-      data = Data(string.utf8)
-    } else {
-      return
-    }
     do {
+      guard let payload = try ClipboardPayload.capture(board), board.changeCount == changeCount
+      else { return }
       try await store.add(
-        kind: kind, data: data, days: defaults.object(forKey: "clips.days") as? Int ?? 30,
+        kind: payload.kind, data: payload.data, text: payload.text,
+        days: defaults.object(forKey: "clips.days") as? Int ?? 30,
         limit: defaults.object(forKey: "clips.count") as? Int ?? 1000)
       if !Task.isCancelled { refresh() }
     } catch { message = error.localizedDescription }
@@ -100,11 +83,7 @@ import SwiftUI
         return false
       }
       let board = NSPasteboard.general
-      board.clearContents()
-      let ok =
-        item.kind == "image"
-        ? board.setData(data, forType: .png)
-        : board.setString(String(decoding: data, as: UTF8.self), forType: .string)
+      let ok = try ClipboardPayload(kind: item.kind, data: data).write(to: board)
       changeCount = board.changeCount
       guard ok else {
         message = "写入剪贴板失败"
@@ -246,7 +225,7 @@ private struct ClipList: View {
         if item.kind == "image" {
           ClipThumbnail(item: item, store: model.store)
         } else {
-          Image(systemName: "text.alignleft").frame(width: 28, height: 28)
+          Image(systemName: item.kind == "rich" ? "doc.richtext" : "text.alignleft").frame(width: 28, height: 28)
         }
         Text(item.preview).lineLimit(2)
         Spacer()
@@ -348,10 +327,10 @@ private struct ClipContent: View {
             image = loaded
             if loaded == nil { issue = "无法显示图片" }
           } else {
-            let data = try await store.payload(item.id)
+            let content = try await store.textPreview(item.id)
             try Task.checkCancellation()
-            text = data.map { String(decoding: $0, as: UTF8.self) }
-            if data == nil { issue = "记录已删除" }
+            text = content
+            if content == nil { issue = "记录已删除" }
           }
         } catch { if !Task.isCancelled { issue = error.localizedDescription } }
       }

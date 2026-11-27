@@ -119,20 +119,22 @@ public actor History {
     return db
   }
 
-  private static func save(_ db: CipherDatabase, kind: String, payload: Data, time: Int64, pinned: Bool)
+  private static func save(_ db: CipherDatabase, kind: String, payload: Data, text: String, time: Int64, pinned: Bool)
     throws
   {
-    guard ["text", "image"].contains(kind), !payload.isEmpty else {
+    guard ["text", "image", "rich"].contains(kind), !payload.isEmpty else {
       throw StorageError("记录类型或内容无效")
     }
     var hash = SHA256()
     hash.update(data: Data(kind.utf8))
     hash.update(data: payload)
     let id = hash.finalize().map { String(format: "%02x", $0) }.joined()
-    let preview =
-      kind == "text"
-      ? String(String(decoding: payload, as: UTF8.self).prefix(160))
-      : "图片 · \(ByteCountFormatter.string(fromByteCount: Int64(payload.count), countStyle: .file))"
+    let preview: String
+    switch kind {
+    case "text": preview = String(String(decoding: payload, as: UTF8.self).prefix(160))
+    case "rich": preview = text.isEmpty ? "富文本" : text
+    default: preview = "图片 · \(ByteCountFormatter.string(fromByteCount: Int64(payload.count), countStyle: .file))"
+    }
     try db.update(
       """
       INSERT INTO clips(id,kind,preview,payload,time,pinned) VALUES(?,?,?,?,?,?)
@@ -143,12 +145,12 @@ public actor History {
         .integer(pinned ? 1 : 0),
       ])
   }
-  public func add(kind: String, data: Data, days: Int = 30, limit: Int = 1000) throws {
+  public func add(kind: String, data: Data, text: String = "", days: Int = 30, limit: Int = 1000) throws {
     let db = try db()
     let time = Int64(Date().timeIntervalSince1970 * 1000)
-    guard data.count <= 32 * 1024 * 1024 else { throw StorageError("单条记录超过 32 MB") }
+    guard data.count <= ClipboardPayload.byteLimit else { throw StorageError("单条记录超过 32 MB") }
     try db.transaction {
-      try Self.save(db, kind: kind, payload: data, time: time, pinned: false)
+      try Self.save(db, kind: kind, payload: data, text: text, time: time, pinned: false)
       try db.update(
         "DELETE FROM clips WHERE pinned=0 AND time < ?",
         [.integer(time - Int64(max(1, days)) * 86_400_000)])
@@ -165,13 +167,22 @@ public actor History {
   }
   public func items(query: String = "", limit: Int = 100) throws -> [HistoryItem] {
     try db().rows(
-      "SELECT id,kind,preview,pinned FROM clips WHERE ?='' OR (kind='text' AND instr(lower(CAST(payload AS TEXT)),lower(?))>0) ORDER BY pinned DESC,time DESC,id LIMIT ?",
+      """
+      SELECT id,kind,substr(preview,1,160),pinned FROM clips WHERE ?='' OR
+        instr(lower(CASE kind WHEN 'text' THEN CAST(payload AS TEXT) WHEN 'rich' THEN preview END),lower(?))>0
+      ORDER BY pinned DESC,time DESC,id LIMIT ?
+      """,
       [.text(query), .text(query), .integer(Int64(limit))]
     ) {
       HistoryItem(
         id: CipherDatabase.string($0, 0), kind: CipherDatabase.string($0, 1),
         preview: CipherDatabase.string($0, 2), pinned: sqlite3_column_int($0, 3) != 0)
     }
+  }
+  func textPreview(_ id: String) throws -> String? {
+    try db().rows("SELECT CASE kind WHEN 'text' THEN CAST(payload AS TEXT) ELSE preview END FROM clips WHERE id=?", [.text(id)]) {
+      CipherDatabase.string($0, 0)
+    }.first
   }
   public func payload(_ id: String) throws -> Data? {
     try db().rows("SELECT payload FROM clips WHERE id=?", [.text(id)]) {
