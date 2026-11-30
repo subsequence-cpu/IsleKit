@@ -3,6 +3,8 @@ import Foundation
 
 struct Sensor: Identifiable, Sendable {
   let path: String, index: UInt8, number: UInt8, name: String, current: Int, values: [Int]
+  let deviceKey: String
+  var preferenceKey: String { "\(deviceKey):\(number)" }
   var id: String { "\(path):\(index):\(number)" }
 }
 
@@ -15,6 +17,7 @@ actor Logitech {
 
   struct Endpoint: Sendable {
     let path: String, productName: String?, bluetooth: Bool
+    let productID: UInt16, serial: String?
   }
 
   // hidapi initialization, error strings, and open options are process-wide.
@@ -35,13 +38,15 @@ actor Logitech {
         guard bluetooth || usb, let ptr = info.path else { continue }
         let path = String(cString: ptr)
         if !result.contains(where: { $0.path == path }) {
-          let productName = info.product_string.map { pointer in
+          func string(_ pointer: UnsafeMutablePointer<wchar_t>?) -> String? {
+            guard let pointer, pointer.pointee != 0 else { return nil }
             let scalars = UnsafeBufferPointer(start: pointer, count: wcslen(pointer)).map {
               UInt32(bitPattern: $0)
             }
             return String(decoding: scalars, as: UTF32.self)
           }
-          result.append(Endpoint(path: path, productName: productName, bluetooth: bluetooth))
+          result.append(Endpoint(path: path, productName: string(info.product_string), bluetooth: bluetooth,
+                                 productID: info.product_id, serial: string(info.serial_number)))
         }
       }
       return result
@@ -113,7 +118,7 @@ actor Logitech {
     return endpoint.bluetooth ? "罗技蓝牙鼠标" : "罗技接收器 · 通道 \(index)"
   }
 
-  private func sensors(handle: OpaquePointer, path: String, index: UInt8, name: () -> String) throws
+  private func sensors(handle: OpaquePointer, endpoint: Endpoint, index: UInt8) throws
     -> (
       UInt8, [Sensor]
     )
@@ -123,7 +128,15 @@ actor Logitech {
     guard feature != 0 else { throw HIDError("此设备不支持 HID++ DPI") }
     let count = try Self.request(handle, index: index, feature: feature, function: 0, params: [])[0]
     guard (1...8).contains(count) else { throw HIDError("传感器数量无效") }
-    let model = name()
+    let model = Self.modelName(handle, index: index, endpoint: endpoint)
+    // HID paths change on reconnect. Prefer the mouse's HID++ unit ID, including behind a receiver.
+    var deviceKey = "\(endpoint.productID):\(endpoint.serial ?? ""):\(index):\(model)"
+    if let feature = try? Self.request(handle, index: index, feature: 0, function: 0, params: [0, 3, 0]).first,
+      feature != 0, let info = try? Self.request(handle, index: index, feature: feature, function: 0, params: []),
+      info.count >= 5, info[1...4].contains(where: { $0 != 0 }), info[1...4].contains(where: { $0 != 255 })
+    {
+      deviceKey = "unit:" + info[1...4].map { String(format: "%02x", $0) }.joined()
+    }
     var sensors: [Sensor] = []
     for number in 0..<count {
       let data = try Self.request(
@@ -153,10 +166,12 @@ actor Logitech {
       let dpi = try readDPI(handle, index: index, feature: feature, number: number)
       guard values.contains(dpi) else { throw HIDError("当前 DPI 不在支持范围内") }
       sensors.append(
-        Sensor(path: path, index: index, number: number, name: model, current: dpi, values: values))
+        Sensor(path: endpoint.path, index: index, number: number, name: model, current: dpi, values: values, deviceKey: deviceKey))
     }
     return (feature, sensors)
   }
+
+  func endpointPaths() -> Set<String> { Set(Self.endpoints().map(\.path)) }
 
   func scan() throws -> [Sensor] {
     var result: [Sensor] = []
@@ -167,8 +182,7 @@ actor Logitech {
       for index: UInt8 in endpoint.bluetooth ? [255] : [255, 1, 2, 3, 4, 5, 6] {
         try Task.checkCancellation()
         if let found = try? sensors(
-          handle: handle, path: endpoint.path, index: index,
-          name: { Self.modelName(handle, index: index, endpoint: endpoint) })
+          handle: handle, endpoint: endpoint, index: index)
         {
           result += found.1
         }
@@ -200,6 +214,6 @@ actor Logitech {
     guard applied == value else { throw HIDError("设备未应用该 DPI，请重新扫描") }
     return Sensor(
       path: sensor.path, index: sensor.index, number: sensor.number, name: sensor.name,
-      current: applied, values: sensor.values)
+      current: applied, values: sensor.values, deviceKey: sensor.deviceKey)
   }
 }

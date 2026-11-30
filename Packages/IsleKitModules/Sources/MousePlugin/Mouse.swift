@@ -13,6 +13,7 @@ enum ButtonCaptureState: Equatable {
   public init(defaults: UserDefaults = .standard) {
     self.defaults = defaults
     preferences = MousePreferences.load(defaults)
+    savedDPI = defaults.dictionary(forKey: "mouse.sensorDPI") as? [String: Int] ?? [:]
     let buttons = hardware
     quitObserver = NotificationCenter.default.addObserver(
       forName: NSApplication.willTerminateNotification,
@@ -32,6 +33,11 @@ enum ButtonCaptureState: Equatable {
   private var tap: CFMachPort?, source: CFRunLoopSource?
   private var presses: [Int: MousePress] = [:]
   private var captureTask: Task<Void, Never>?, scanTask: Task<Void, Never>?
+  private var savedDPI: [String: Int]
+  private var restoreMonitor: Task<Void, Never>?
+  private var wakeObserver: NSObjectProtocol?
+  private var needsDPICheck = true
+  private var lastMovement = Date.distantPast
   private var dpiTask: Task<Void, Never>?
   @Published private(set) var requestedDPI: [String: Int] = [:]
   private let wheel = MouseWheel()
@@ -71,6 +77,10 @@ enum ButtonCaptureState: Equatable {
     scanTask?.cancel()
     dpiTask?.cancel()
     dpiTask = nil
+    restoreMonitor?.cancel()
+    restoreMonitor = nil
+    if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
+    wakeObserver = nil
     requestedDPI.removeAll()
     busy = false
     guard enabled else {
@@ -78,6 +88,7 @@ enum ButtonCaptureState: Equatable {
       sensors = []
       return
     }
+    startDPIMonitor()
     guard AXIsProcessTrusted() else {
       status = "等待辅助功能授权，按键与滚轮尚未接管。"
       permissionTask = Task { [weak self] in
@@ -212,6 +223,9 @@ enum ButtonCaptureState: Equatable {
       return true
     }
     if type == .mouseMoved {
+      let now = Date()
+      if now.timeIntervalSince(lastMovement) > 30 { needsDPICheck = true }
+      lastMovement = now
       guard
         hardwarePresses.values.contains(where: {
           $0.action == .spaces || $0.action == .navigationGesture
@@ -266,6 +280,40 @@ enum ButtonCaptureState: Equatable {
     (123...126).contains(key) ? modifiers.union([.maskNumericPad, .maskSecondaryFn]) : modifiers
   }
 
+  private func startDPIMonitor() {
+    guard enabled, !savedDPI.isEmpty, restoreMonitor == nil else { return }
+    needsDPICheck = true
+    wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+      forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+    ) { [weak self] _ in Task { @MainActor in self?.needsDPICheck = true } }
+    restoreMonitor = Task { [weak self, hid] in
+      var previousPaths: Set<String> = []
+      var attempts = 0
+      while !Task.isCancelled {
+        if let self, CGPreflightListenEventAccess() {
+          let paths = await hid.endpointPaths()
+          guard !Task.isCancelled else { return }
+          if paths != previousPaths || self.needsDPICheck {
+            previousPaths = paths
+            self.needsDPICheck = false
+            attempts = 6
+          }
+          // A receiver can enumerate before the paired mouse responds after wake.
+          if attempts > 0, !paths.isEmpty, !self.busy, self.dpiTask == nil {
+            attempts -= 1
+            self.scanDevices(requestPermission: false)
+            await self.scanTask?.value
+            await self.dpiTask?.value
+            if attempts < 5, self.savedDPI.allSatisfy({ key, value in
+              self.sensors.contains { $0.preferenceKey == key && $0.current == value }
+            }) { attempts = 0 }
+          }
+        }
+        do { try await Task.sleep(for: .seconds(4)) } catch { return }
+      }
+    }
+  }
+
   func scanOnEntry() async {
     guard enabled else { return }
     await dpiTask?.value
@@ -289,6 +337,11 @@ enum ButtonCaptureState: Equatable {
         let found = try await hid.scan()
         try Task.checkCancellation()
         sensors = found
+        busy = false
+        let groups = Dictionary(grouping: found, by: \.preferenceKey)
+        for sensor in found where groups[sensor.preferenceKey]?.count == 1 {
+          if let value = savedDPI[sensor.preferenceKey] { setDPI(value, for: sensor) }
+        }
         dpiStatus = sensors.isEmpty ? "未发现支持 HID++ DPI 的罗技设备" : ""
       } catch { if !Task.isCancelled { dpiStatus = error.localizedDescription } }
       if !Task.isCancelled { busy = false }
@@ -311,6 +364,11 @@ enum ButtonCaptureState: Equatable {
           try Task.checkCancellation()
           if let index = sensors.firstIndex(where: { $0.id == updated.id }) {
             sensors[index] = updated
+          }
+          if savedDPI[updated.preferenceKey] != updated.current {
+            savedDPI[updated.preferenceKey] = updated.current
+            defaults.set(savedDPI, forKey: "mouse.sensorDPI")
+            startDPIMonitor()
           }
           dpiStatus = ""
         } catch {
