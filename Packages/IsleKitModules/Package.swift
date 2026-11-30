@@ -1,7 +1,7 @@
 // swift-tools-version: 6.0
 import PackageDescription
 
-let plugins = ["DeveloperToolsPlugin", "ClipboardPlugin", "FinderActionsPlugin", "MousePlugin"]
+let plugins = ["DeveloperToolsPlugin", "ClipboardPlugin", "FinderActionsPlugin", "MousePlugin", "DockPreviewPlugin"]
 let shared = ["PluginKit", "DesignSystem", "FinderActionsShared"]
 let package = Package(
     name: "IsleKitModules",
@@ -21,6 +21,7 @@ let package = Package(
         .target(name: "ClipboardPlugin", dependencies: ["PluginKit", "DesignSystem", "CSQLCipher"]),
         .target(name: "FinderActionsPlugin", dependencies: ["PluginKit", "FinderActionsShared"]),
         .target(name: "CHID", exclude: ["LICENSE"], linkerSettings: [.linkedFramework("IOKit"), .linkedFramework("CoreFoundation"), .linkedFramework("AppKit")]),
+        .target(name: "DockPreviewPlugin", dependencies: ["PluginKit"]),
         .target(name: "MousePlugin", dependencies: ["PluginKit", "DesignSystem", "CHID"])
     ]
 )

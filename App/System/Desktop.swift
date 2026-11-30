@@ -1,6 +1,7 @@
 import Carbon
 import ClipboardPlugin
 import DeveloperToolsPlugin
+import DockPreviewPlugin
 import FinderActionsPlugin
 import MousePlugin
 import PluginKit
@@ -25,7 +26,7 @@ private final class ClipPanel: NSPanel {
   private var panel: NSPanel?
   var openWindow: (() -> Void)?
 
-  init() { registry = PluginRegistry([DeveloperTools(), clipboard, finder, mouse]) }
+  init() { registry = PluginRegistry([DeveloperTools(), clipboard, finder, mouse, DockPreview()]) }
 
   func go(_ id: String) {
     query = ""

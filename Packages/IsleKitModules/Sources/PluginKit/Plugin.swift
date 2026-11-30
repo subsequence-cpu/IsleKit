@@ -40,7 +40,7 @@ extension IslandPlugin {
     self.defaults = defaults
     enabled = Set(
       defaults.stringArray(forKey: "plugins.enabled")
-        ?? plugins.filter { $0.id != "mouse" }.map(\.id))
+        ?? plugins.filter { $0.id != "mouse" && $0.id != "dock-preview" }.map(\.id))
     recent = defaults.stringArray(forKey: "commands.recent") ?? []
     favorites = defaults.stringArray(forKey: "commands.favorites") ?? []
     for plugin in plugins { plugin.setEnabled(enabled.contains(plugin.id)) }
