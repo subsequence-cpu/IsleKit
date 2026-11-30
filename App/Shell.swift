@@ -11,7 +11,7 @@ struct Shell: View {
   var plugin: (any IslandPlugin)? {
     registry.owner(of: desktop.route)
       ?? registry.plugins.first {
-        $0.id == desktop.route && (registry.enabled.contains($0.id) || $0.id == desktop.mouse.id)
+        $0.id == desktop.route && (registry.enabled.contains($0.id) || desktop.hasPluginSettings($0.id))
       }
   }
   var current: ToolCommand? { registry.commands.first { $0.id == desktop.route } }

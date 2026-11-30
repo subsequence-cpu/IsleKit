@@ -23,11 +23,11 @@ extension Shell {
                 }
                 Spacer()
               }
-              if id == desktop.mouse.id {
+              if desktop.hasPluginSettings(id) {
                 Button { desktop.go(id) } label: {
                   details.contentShape(Rectangle())
                 }.buttonStyle(.plain).accessibilityLabel(plugin.title)
-                  .accessibilityIdentifier("mouse.pluginDetails")
+                  .accessibilityIdentifier("\(id).pluginDetails")
               } else {
                 details
               }

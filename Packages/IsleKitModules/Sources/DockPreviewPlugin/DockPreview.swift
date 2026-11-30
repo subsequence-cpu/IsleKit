@@ -30,7 +30,22 @@ private struct PreviewWindow: Identifiable {
 @MainActor public final class DockPreview: ObservableObject, IslandPlugin {
   public let id = "dock-preview", title = "程序坞预览", icon = "dock-preview"
   public let summary = "悬停查看应用窗口，点选缩略图切换。"
-  public init() {}
+  private let defaults: UserDefaults
+  @Published var preferences: PreviewPreferences {
+    didSet {
+      if let data = try? JSONEncoder().encode(preferences) {
+        defaults.set(data, forKey: "dockPreview.preferences")
+      }
+      hide()
+    }
+  }
+
+  public init(defaults: UserDefaults = .standard) {
+    self.defaults = defaults
+    preferences = defaults.data(forKey: "dockPreview.preferences").flatMap {
+      try? JSONDecoder().decode(PreviewPreferences.self, from: $0)
+    } ?? PreviewPreferences()
+  }
   private var monitor: Task<Void, Never>?
   private var captures: Task<Void, Never>?
   private var panel: NSPanel?
@@ -74,6 +89,10 @@ private struct PreviewWindow: Identifiable {
       if target != nil && Date().timeIntervalSince(lastHit) > 0.38 { hide() }
       return
     }
+    if let id = hit.app.bundleIdentifier, preferences.excludedApps[id] != nil {
+      if target != nil { hide() }
+      return
+    }
     lastHit = Date()
     if target != hit.app || (!anchor.intersects(hit.frame) && !anchor.isEmpty) {
       hide()
@@ -81,7 +100,7 @@ private struct PreviewWindow: Identifiable {
       since = lastHit
     }
     anchor = hit.frame
-    if !attempted && lastHit.timeIntervalSince(since) >= 0.28 {
+    if !attempted && lastHit.timeIntervalSince(since) >= preferences.delay / 1000 {
       attempted = true
       show(hit.app, screen: screen)
     }
@@ -122,9 +141,29 @@ private struct PreviewWindow: Identifiable {
     let handles = attribute(owner, kAXWindowsAttribute) as? [AXUIElement] ?? []
     windows = handles.filter { attribute($0, kAXRoleAttribute) as? String == kAXWindowRole }
       .map { PreviewWindow(element: $0, title: attribute($0, kAXTitleAttribute) as? String ?? "", frame: bounds($0)) }
+    if preferences.visibleOnly {
+      let visible = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+        as? [[String: Any]] ?? []).filter {
+          $0[kCGWindowOwnerPID as String] as? pid_t == app.processIdentifier && $0[kCGWindowLayer as String] as? Int == 0
+        }
+      let all = windows
+      windows = all.filter { row in
+        guard attribute(row.element, kAXMinimizedAttribute) as? Bool != true, let frame = row.frame else { return false }
+        return visible.contains { entry in
+          guard let bounds = entry[kCGWindowBounds as String] as? NSDictionary,
+            CGRect(dictionaryRepresentation: bounds) == frame else { return false }
+          let title = entry[kCGWindowName as String] as? String
+          if let title, !title.isEmpty, title != row.title { return false }
+          return all.filter { $0.frame == frame && (title?.isEmpty != false || $0.title == title) }.count == 1
+        }
+      }
+    }
+    if preferences.alphabetical {
+      windows.sort { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+    }
     guard !windows.isEmpty else { return }
     let area = screen.visibleFrame.insetBy(dx: 6, dy: 6)
-    let size = CGSize(width: min(area.width, CGFloat(windows.count) * 164 + 16), height: 140)
+    let size = CGSize(width: min(area.width, CGFloat(windows.count) * (preferences.size.width + 8) + 16), height: preferences.size.height + 52)
     let panel = NSPanel(contentRect: CGRect(origin: .zero, size: size),
       styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
     panel.level = .popUpMenu
@@ -137,7 +176,7 @@ private struct PreviewWindow: Identifiable {
     panel.setFrame(CGRect(origin: origin, size: size), display: true)
     self.panel = panel
     panel.orderFrontRegardless()
-    if CGPreflightScreenCaptureAccess() {
+    if preferences.thumbnails && CGPreflightScreenCaptureAccess() {
       captures = Task { [weak self] in await self?.loadImages(pid: app.processIdentifier) }
     }
   }
@@ -168,7 +207,7 @@ private struct PreviewWindow: Identifiable {
       let image: CGImage?
       if #available(macOS 14, *) {
         let config = SCStreamConfiguration()
-        let scale = min(1, 360 / max(1, match.frame.width), 220 / max(1, match.frame.height))
+        let scale = min(1, (preferences.size.width * 2) / max(1, match.frame.width), (preferences.size.height * 2) / max(1, match.frame.height))
         config.width = max(1, Int(match.frame.width * scale))
         config.height = max(1, Int(match.frame.height * scale))
         config.showsCursor = false
@@ -192,12 +231,13 @@ private struct PreviewWindow: Identifiable {
     AXUIElementPerformAction(row.element, kAXRaiseAction as CFString)
   }
 
-  public func page(command: String?) -> AnyView { AnyView(PreviewSettings()) }
+  public func page(command: String?) -> AnyView { AnyView(PreviewSettings(plugin: self)) }
 }
 
 private struct PreviewStrip: View {
   @ObservedObject var plugin: DockPreview
   let app: NSRunningApplication
+  @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
   var body: some View {
     ScrollView(.horizontal) {
       HStack(spacing: 8) {
@@ -210,39 +250,16 @@ private struct PreviewStrip: View {
                 } else if let icon = app.icon {
                   Image(nsImage: icon).resizable().scaledToFit().frame(width: 36, height: 36)
                 }
-              }.frame(width: 156, height: 88)
+              }.frame(width: plugin.preferences.size.width, height: plugin.preferences.size.height)
               Text(row.title.isEmpty ? (app.localizedName ?? "窗口") : row.title)
-                .font(.caption).lineLimit(1).frame(width: 152)
+                .font(.caption).lineLimit(1).frame(width: plugin.preferences.size.width - 4)
             }.contentShape(Rectangle())
           }.buttonStyle(.plain)
         }
       }.padding(10)
-    }.frame(maxHeight: .infinity).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
-  }
-}
-
-private struct PreviewSettings: View {
-  @ViewState private var accessibility = AXIsProcessTrusted()
-  @ViewState private var recording = CGPreflightScreenCaptureAccess()
-  var body: some View {
-    VStack(alignment: .leading, spacing: 12) {
-      Text("将指针停在程序坞的应用图标上，点选窗口即可切换。")
-      Button(accessibility ? "辅助功能已授权" : "开启辅助功能") {
-        _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
-        openPane("Accessibility")
-      }.disabled(accessibility)
-      Button(recording ? "窗口缩略图已授权" : "允许录屏以显示缩略图") {
-        if !CGRequestScreenCaptureAccess() { openPane("ScreenCapture") }
-        recording = CGPreflightScreenCaptureAccess()
-      }.disabled(recording)
-    }.onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-      accessibility = AXIsProcessTrusted()
-      recording = CGPreflightScreenCaptureAccess()
-    }
-  }
-  private func openPane(_ name: String) {
-    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_" + name) {
-      NSWorkspace.shared.open(url)
+    }.frame(maxHeight: .infinity).background {
+      RoundedRectangle(cornerRadius: 12).fill(.regularMaterial)
+        .opacity(reduceTransparency ? 1 : plugin.preferences.opacity)
     }
   }
 }

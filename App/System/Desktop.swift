@@ -13,7 +13,7 @@ private final class ClipPanel: NSPanel {
 
 @MainActor final class Desktop: ObservableObject {
   let clipboard = Clipboard(), finder = FinderActions()
-  let mouse = Mouse()
+  let mouse = Mouse(), dockPreview = DockPreview()
   let registry: PluginRegistry
   @Published var route = "home"
   @Published var query = ""
@@ -26,14 +26,16 @@ private final class ClipPanel: NSPanel {
   private var panel: NSPanel?
   var openWindow: (() -> Void)?
 
-  init() { registry = PluginRegistry([DeveloperTools(), clipboard, finder, mouse, DockPreview()]) }
+  init() { registry = PluginRegistry([DeveloperTools(), clipboard, finder, mouse, dockPreview]) }
+
+  func hasPluginSettings(_ id: String) -> Bool { id == mouse.id || id == dockPreview.id }
 
   func go(_ id: String) {
     query = ""
     if registry.owner(of: id) != nil {
       route = id
       registry.record(id)
-    } else if ["home", "plugins", "settings", mouse.id].contains(id)
+    } else if ["home", "plugins", "settings"].contains(id) || hasPluginSettings(id)
       || registry.enabled.contains(id)
     {
       route = id
@@ -45,7 +47,7 @@ private final class ClipPanel: NSPanel {
     let active = route == plugin.id || registry.owner(of: route)?.id == plugin.id
     registry.toggle(plugin)
     if !registry.enabled.contains(plugin.id) {
-      if active && plugin.id != mouse.id { go("home") }
+      if active && !hasPluginSettings(plugin.id) { go("home") }
       if plugin.id == clipboard.id { panel?.orderOut(nil) }
     }
     if plugin.id == clipboard.id { registerHotkeys() }
