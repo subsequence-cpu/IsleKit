@@ -52,7 +52,9 @@ struct MousePage: View {
       GroupBox {
         VStack(alignment: .leading, spacing: 10) {
           ForEach(model.preferences.buttons, id: \.self) { button in
-            LabeledContent(title(button)) {
+            HStack {
+              Text(title(button))
+              Spacer()
               Picker(
                 title(button),
                 selection: Binding(

@@ -38,9 +38,11 @@ struct PreviewSettings: View {
             .frame(maxWidth: 220).accessibilityLabel("显示延迟")
           Text("\(Int(plugin.preferences.delay)) ms").monospacedDigit().frame(width: 65, alignment: .trailing)
         }
-        Picker("预览大小", selection: $plugin.preferences.size) {
-          ForEach(PreviewSize.allCases, id: \.self) { Text($0.label).tag($0) }
-        }.pickerStyle(.segmented).fixedSize()
+        LabeledContent("预览大小") {
+          Picker("预览大小", selection: $plugin.preferences.size) {
+            ForEach(PreviewSize.allCases, id: \.self) { Text($0.label).tag($0) }
+          }.labelsHidden().pickerStyle(.segmented).fixedSize()
+        }
         LabeledContent("背景不透明度") {
           Slider(value: $plugin.preferences.opacity, in: 0.3...1, step: 0.05)
             .frame(maxWidth: 220).accessibilityLabel("背景不透明度")

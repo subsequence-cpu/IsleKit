@@ -26,12 +26,13 @@ struct Preferences: View {
           }))
       Divider()
       Text("快捷键").font(.headline)
-      HStack {
-        Text("启动台搜索")
+      LabeledContent("启动台搜索") {
         ShortcutRecorder(shortcut: desktop.launcherKey) { desktop.changeShortcut($0, id: 1) }.frame(
           width: 128, height: 27)
       }
-      Text("运行工具         ⌘ ↵")
+      LabeledContent("运行工具") {
+        Text("⌘ ↵").frame(width: 128)
+      }
       if !desktop.shortcutError.isEmpty { Text(desktop.shortcutError) }
       if !status.isEmpty { Text(status) }
     }.frame(maxWidth: .infinity, alignment: .leading).padding(20).background(
