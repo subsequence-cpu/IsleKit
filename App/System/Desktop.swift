@@ -7,8 +7,83 @@ import MousePlugin
 import PluginKit
 import SwiftUI
 
-private final class ClipPanel: NSPanel {
+private final class ClipPanel: NSPanel, NSWindowDelegate {
+  private let previewWidth: CGFloat = 300
+  private var previewCard: AnyView?
+  private let gap: CGFloat = 10
+  private let preview = NSPanel(
+    contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
+
   override var canBecomeKey: Bool { true }
+
+  func prepare(on screen: NSScreen) {
+    delegate = self
+    preview.title = "内容预览"
+    preview.isOpaque = false
+    preview.backgroundColor = .clear
+    preview.hasShadow = true
+    preview.ignoresMouseEvents = true
+    preview.isMovable = false
+    preview.isReleasedWhenClosed = false
+    preview.level = level
+    preview.collectionBehavior = collectionBehavior
+    let area = screen.visibleFrame
+    let height = min(frame.height, area.height)
+    let width = min(frame.width, area.width * 0.55)
+    setFrame(NSRect(x: area.midX - width / 2, y: area.midY - height / 2,
+                    width: width, height: height), display: false)
+  }
+
+  func updatePreview(_ content: AnyView?) {
+    previewCard = content
+    guard content != nil else {
+      if preview.parent != nil { removeChildWindow(preview) }
+      preview.orderOut(nil)
+      preview.contentViewController = nil
+      preview.contentView = nil
+      return
+    }
+    positionPreview()
+    if preview.parent == nil { addChildWindow(preview, ordered: .above) }
+  }
+
+  private func positionPreview() {
+    guard let card = previewCard, let area = screen?.visibleFrame else { return }
+    let right = area.maxX - frame.maxX - gap
+    let left = frame.minX - area.minX - gap
+    let useRight = right >= previewWidth || right >= left
+    let width = min(previewWidth, max(180, useRight ? right : left), area.width)
+    let x = useRight ? frame.maxX + gap : frame.minX - gap - width
+    let root = card.frame(width: width).fixedSize(horizontal: false, vertical: true)
+    let host: NSHostingController<AnyView>
+    if let existing = preview.contentViewController as? NSHostingController<AnyView> {
+      host = existing
+      host.rootView = AnyView(root)
+    } else {
+      host = NSHostingController(rootView: AnyView(root))
+      host.sizingOptions = []
+      preview.contentViewController = host
+    }
+    let height = min(ceil(host.sizeThatFits(in: NSSize(width: width, height: area.height)).height), area.height)
+    let pointer = NSEvent.mouseLocation
+    let top = frame.contains(pointer) ? pointer.y + 18 : frame.maxY - 72
+    let origin = NSPoint(x: min(max(x, area.minX), area.maxX - width),
+                         y: min(max(top - height, area.minY), area.maxY - height))
+    preview.setFrame(NSRect(origin: origin, size: NSSize(width: width, height: height)), display: true)
+  }
+
+  func windowDidMove(_ notification: Notification) {
+    if preview.parent != nil { positionPreview() }
+  }
+
+  func windowDidResize(_ notification: Notification) {
+    if preview.parent != nil { positionPreview() }
+  }
+
+  func windowWillClose(_ notification: Notification) {
+    updatePreview(nil)
+    contentView = nil
+  }
 }
 
 @MainActor final class Desktop: ObservableObject {
@@ -23,7 +98,7 @@ private final class ClipPanel: NSPanel {
   private var hotkeys: [UInt32: EventHotKeyRef] = [:]
   @Published var launcherKey = Shortcut.saved(1)
   @Published var clipboardKey = Shortcut.saved(2)
-  private var panel: NSPanel?
+  private var panel: ClipPanel?
   var openWindow: (() -> Void)?
 
   init() { registry = PluginRegistry([DeveloperTools(), clipboard, finder, mouse, dockPreview]) }
@@ -48,7 +123,7 @@ private final class ClipPanel: NSPanel {
     registry.toggle(plugin)
     if !registry.enabled.contains(plugin.id) {
       if active && !hasPluginSettings(plugin.id) { go("home") }
-      if plugin.id == clipboard.id { panel?.orderOut(nil) }
+      if plugin.id == clipboard.id { panel?.close() }
     }
     if plugin.id == clipboard.id { registerHotkeys() }
   }
@@ -63,24 +138,29 @@ private final class ClipPanel: NSPanel {
   func showClipboard() {
     guard registry.enabled.contains(clipboard.id) else { return }
     if panel?.isVisible == true {
-      panel?.orderOut(nil)
+      panel?.close()
       return
     }
     if panel == nil {
       let window = ClipPanel(
-        contentRect: .init(x: 0, y: 0, width: 530, height: 420),
+        contentRect: .init(x: 0, y: 0, width: 530, height: 600),
         styleMask: [.titled, .closable, .resizable, .nonactivatingPanel], backing: .buffered,
         defer: false)
       window.title = "岛匣 · 剪贴板"
       window.level = .floating
       window.isReleasedWhenClosed = false
       window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
-      window.contentView = NSHostingView(
-        rootView: clipboard.panel(in: window).padding(8).background(WindowEditingDismissal()))
-      window.center()
+      if let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main {
+        window.prepare(on: screen)
+      }
       panel = window
     }
-    panel?.makeKeyAndOrderFront(nil)
+    guard let panel else { return }
+    let list = clipboard.panel(in: panel) { [weak panel] in panel?.updatePreview($0) }
+    let frame = panel.frame
+    panel.contentView = NSHostingView(rootView: list.padding(8).background(WindowEditingDismissal()))
+    panel.setFrame(frame, display: false)
+    panel.makeKeyAndOrderFront(nil)
   }
   func registerHotkeys() {
     for hotkey in hotkeys.values { UnregisterEventHotKey(hotkey) }

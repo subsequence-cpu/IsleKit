@@ -97,8 +97,8 @@ import SwiftUI
     }
   }
   public func page(command: String?) -> AnyView { AnyView(ClipList(model: self)) }
-  public func panel(in window: NSPanel) -> AnyView {
-    AnyView(ClipList(model: self, panel: window))
+  public func panel(in window: NSPanel, updatePreview: @escaping (AnyView?) -> Void) -> AnyView {
+    AnyView(ClipList(model: self, panel: window, updatePreview: updatePreview))
   }
 }
 
@@ -109,9 +109,11 @@ private struct HistoryRowStyle: ButtonStyle {
 private struct ClipList: View {
   @ObservedObject var model: Clipboard
   weak var panel: NSPanel?
+  var updatePreview: ((AnyView?) -> Void)?
   @ViewState private var confirmationVisible = false
   @ViewState private var copyTask: Task<Void, Never>?
   @ViewState private var selected: String?
+  @ViewState private var highlighted: String?
   @ViewState private var confirmingClear = false
   @ViewState private var preferences = false
   @ViewState private var preview: HistoryItem?
@@ -141,11 +143,11 @@ private struct ClipList: View {
       if model.items.isEmpty { Text("没有匹配的记录").foregroundStyle(.secondary).padding() }
       HStack(spacing: 10) {
         historyList.frame(minWidth: 145, maxWidth: .infinity)
-        if !model.items.isEmpty {
+        if panel == nil && !model.items.isEmpty {
           Divider()
           VStack(alignment: .leading, spacing: 8) {
             Text("内容预览").font(.headline)
-            if let item = model.items.first(where: { $0.id == selected }) {
+            if let item = model.items.first(where: { $0.id == highlighted }) {
               ClipContent(item: item, store: model.store).id(item.id)
             }
           }.frame(minWidth: 120, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -155,10 +157,22 @@ private struct ClipList: View {
         if confirmationVisible { CopyNotice().padding(.bottom, 12).allowsHitTesting(false) }
       }
       .onChange(of: model.items.map(\.id)) { ids in
-        if !ids.contains(selected ?? "") { selected = ids.first }
+        if let highlighted, !ids.contains(highlighted) { self.highlighted = nil }
+        if !ids.contains(selected ?? "") { selected = panel == nil ? ids.first : nil }
+      }
+      .task(id: highlighted) {
+        guard let updatePreview else { return }
+        updatePreview(nil)
+        guard let id = highlighted else { return }
+        do { try await Task.sleep(for: .milliseconds(280)) } catch { return }
+        guard !Task.isCancelled, panel?.isVisible == true, highlighted == id,
+              let item = model.items.first(where: { $0.id == id }) else { return }
+        updatePreview(AnyView(ClipHoverCard(item: item, store: model.store)))
       }
       HStack {
-        Button("预览") { preview = model.items.first { $0.id == selected } }.disabled(selected == nil)
+        if panel == nil {
+          Button("预览") { preview = model.items.first { $0.id == selected } }.disabled(selected == nil)
+        }
         if model.items.count >= model.limit {
           Button("加载更多") {
             model.limit += 100
@@ -170,7 +184,7 @@ private struct ClipList: View {
           resetConfirmation()
           confirmingClear = true
         }.disabled(model.items.isEmpty && model.query.isEmpty)
-        if let panel { Button("关闭") { panel.orderOut(nil) }.keyboardShortcut(.cancelAction) }
+        if let panel { Button("关闭") { panel.close() }.keyboardShortcut(.cancelAction) }
       }
       if !model.message.isEmpty { Text(model.message).font(.caption).textSelection(.enabled) }
     }.padding().background(.background, in: RoundedRectangle(cornerRadius: 14))
@@ -183,11 +197,18 @@ private struct ClipList: View {
       .sheet(item: $preview) { ClipPreview(item: $0, store: model.store) }
       .onAppear {
         model.refresh()
-        selected = model.items.first?.id
+        if panel == nil { selected = model.items.first?.id }
       }
-      .onDisappear { resetConfirmation() }
-      .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification, object: panel)) { _ in
-        if panel != nil { resetConfirmation() }
+      .onDisappear {
+        highlighted = nil
+        resetConfirmation()
+        updatePreview?(nil)
+      }
+      .onHover { inside in
+        if !inside { highlighted = nil }
+      }
+      .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification, object: panel)) { _ in
+        if panel != nil { highlighted = nil }
       }
       .onChange(of: model.query) { _ in
         model.limit = 100
@@ -207,18 +228,23 @@ private struct ClipList: View {
       .historyKeyboardFocus()
       .onMoveCommand { direction in
         guard direction == .up || direction == .down, !model.items.isEmpty else { return }
-        let current = model.items.firstIndex { $0.id == selected } ?? 0
+        let current = model.items.firstIndex { $0.id == highlighted } ?? (direction == .down ? -1 : 0)
         let index = min(model.items.count - 1, max(0, current + (direction == .down ? 1 : -1)))
         let id = model.items[index].id
-        selected = id
+        select(id)
         scroll.scrollTo(id)
       }
     }
   }
 
+  private func select(_ id: String) {
+    selected = id
+    highlighted = id
+  }
+
   private func historyRow(_ item: HistoryItem) -> some View {
     Button {
-      selected = item.id
+      select(item.id)
       restore(item)
     } label: {
       HStack(spacing: 8) {
@@ -233,18 +259,21 @@ private struct ClipList: View {
       }
       .padding(.horizontal, 6).frame(height: 36)
       .background(
-        selected == item.id ? Color.primary.opacity(0.10) : .clear,
+        highlighted == item.id ? Color.primary.opacity(0.10) : .clear,
         in: RoundedRectangle(cornerRadius: 7))
       .contentShape(Rectangle())
     }
     .buttonStyle(HistoryRowStyle())
-    .accessibilityAddTraits(selected == item.id ? .isSelected : [])
+    .accessibilityAddTraits(highlighted == item.id ? .isSelected : [])
     .onContinuousHover { phase in
-      guard case .active = phase else { return }
+      guard case .active = phase else {
+        if panel != nil, highlighted == item.id { highlighted = nil }
+        return
+      }
       let pointer = NSEvent.mouseLocation
       guard pointer != lastPointer else { return }
       lastPointer = pointer
-      selected = item.id
+      select(item.id)
     }
     .contextMenu {
       Button("预览") { preview = item }
@@ -264,13 +293,16 @@ private struct ClipList: View {
     resetConfirmation()
     copyTask = Task {
       guard await model.copy(item), !Task.isCancelled else { return }
-      confirmationVisible = true
       NSAccessibility.post(
         element: NSApp as Any, notification: .announcementRequested,
         userInfo: [.announcement: "已复制", .priority: NSAccessibilityPriorityLevel.medium.rawValue])
+      if let panel {
+        panel.close()
+        return
+      }
+      confirmationVisible = true
       do { try await Task.sleep(for: .seconds(1.2)) } catch { return }
       confirmationVisible = false
-      panel?.orderOut(nil)
     }
   }
   func modify(_ item: HistoryItem, pin: Bool) {
@@ -280,6 +312,24 @@ private struct ClipList: View {
         model.refresh()
       } catch { model.message = error.localizedDescription }
     }
+  }
+}
+
+private struct ClipHoverCard: View {
+  let item: HistoryItem, store: History
+
+  var body: some View {
+    Group {
+      if item.kind == "image" {
+        ClipContent(item: item, store: store).id(item.id).frame(height: 160)
+      } else {
+        Text(verbatim: item.preview).lineLimit(7)
+      }
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .padding(14)
+    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+    .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(.primary.opacity(0.12)) }
   }
 }
 
