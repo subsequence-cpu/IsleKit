@@ -20,11 +20,43 @@ private func bounds(_ element: AXUIElement) -> CGRect? {
 }
 
 private struct PreviewWindow: Identifiable {
-  let id = UUID()
-  let element: AXUIElement
+  let id: CGWindowID
+  let element: AXUIElement?
   let title: String
-  let frame: CGRect?
+  let shareable: Bool
   var image: CGImage?
+}
+
+private struct SystemWindow {
+  let id: CGWindowID
+  let title: String
+  let frame: CGRect
+  let layer: Int
+  let onScreen: Bool
+  let shareable: Bool
+
+  static func list(pid: pid_t, visibleOnly: Bool) -> [Self] {
+    let options: CGWindowListOption = visibleOnly ? [.optionOnScreenOnly, .excludeDesktopElements] : [.excludeDesktopElements]
+    let info = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] ?? []
+    return info.compactMap { entry in
+      guard entry[kCGWindowOwnerPID as String] as? pid_t == pid,
+        let id = entry[kCGWindowNumber as String] as? CGWindowID,
+        let layer = entry[kCGWindowLayer as String] as? Int,
+        let rect = entry[kCGWindowBounds as String] as? NSDictionary,
+        let frame = CGRect(dictionaryRepresentation: rect), !frame.isEmpty else { return nil }
+      return Self(id: id, title: entry[kCGWindowName as String] as? String ?? "", frame: frame,
+        layer: layer, onScreen: entry[kCGWindowIsOnscreen as String] as? Bool == true,
+        shareable: (entry[kCGWindowSharingState as String] as? Int ?? 0) != 0)
+    }
+  }
+
+
+}
+
+private func accessibilityWindows(_ pid: pid_t) -> [AXUIElement] {
+  let owner = AXUIElementCreateApplication(pid)
+  AXUIElementSetMessagingTimeout(owner, 0.25)
+  return attribute(owner, kAXWindowsAttribute) as? [AXUIElement] ?? []
 }
 
 @MainActor public final class DockPreview: ObservableObject, IslandPlugin {
@@ -36,16 +68,20 @@ private struct PreviewWindow: Identifiable {
       if let data = try? JSONEncoder().encode(preferences) {
         defaults.set(data, forKey: "dockPreview.preferences")
       }
+      thumbnails.removeAllObjects()
       hide()
     }
   }
 
   public init(defaults: UserDefaults = .standard) {
+    thumbnails.countLimit = 64
     self.defaults = defaults
     preferences = defaults.data(forKey: "dockPreview.preferences").flatMap {
       try? JSONDecoder().decode(PreviewPreferences.self, from: $0)
     } ?? PreviewPreferences()
   }
+  private var selection: Task<Void, Never>?
+  private let thumbnails = NSCache<NSString, CGImage>()
   private var monitor: Task<Void, Never>?
   private var captures: Task<Void, Never>?
   private var panel: NSPanel?
@@ -53,10 +89,13 @@ private struct PreviewWindow: Identifiable {
   private var anchor = CGRect.zero
   private var since = Date.distantPast
   private var lastHit = Date.distantPast
-  private var attempted = false
+  private var attempts = 0
+  @Published fileprivate var failedWindow: CGWindowID?
   @Published fileprivate var windows: [PreviewWindow] = []
 
   public func setEnabled(_ enabled: Bool) {
+    selection?.cancel()
+    thumbnails.removeAllObjects()
     monitor?.cancel()
     monitor = nil
     hide()
@@ -70,6 +109,8 @@ private struct PreviewWindow: Identifiable {
   }
 
   private func hide() {
+    selection?.cancel()
+    failedWindow = nil
     captures?.cancel()
     captures = nil
     panel?.orderOut(nil)
@@ -77,7 +118,7 @@ private struct PreviewWindow: Identifiable {
     panel = nil
     windows = []
     target = nil
-    attempted = false
+    attempts = 0
   }
 
   private func tick() {
@@ -100,8 +141,8 @@ private struct PreviewWindow: Identifiable {
       since = lastHit
     }
     anchor = hit.frame
-    if !attempted && lastHit.timeIntervalSince(since) >= preferences.delay / 1000 {
-      attempted = true
+    if panel == nil && attempts < 3 && lastHit.timeIntervalSince(since) >= preferences.delay / 1000 + Double(attempts) * 0.6 {
+      attempts += 1
       show(hit.app, screen: screen)
     }
   }
@@ -121,8 +162,11 @@ private struct PreviewWindow: Identifiable {
       guard let tile = hit else { break }
       if attribute(tile, kAXSubroleAttribute) as? String == "AXApplicationDockItem",
         let url = attribute(tile, kAXURLAttribute) as? URL, let rect = bounds(tile) {
-        let matches = NSWorkspace.shared.runningApplications.filter {
-          $0.bundleURL?.standardizedFileURL.path == url.standardizedFileURL.path && !$0.isTerminated
+        let running = NSWorkspace.shared.runningApplications.filter { !$0.isTerminated }
+        let path = url.standardizedFileURL.path
+        var matches = running.filter { $0.bundleURL?.standardizedFileURL.path == path }
+        if matches.isEmpty, let identifier = Bundle(url: url)?.bundleIdentifier {
+          matches = running.filter { $0.bundleIdentifier == identifier }
         }
         guard matches.count == 1, let app = matches.first else { return nil }
         return (app, CGRect(x: rect.minX, y: primary.frame.maxY - rect.maxY,
@@ -136,27 +180,36 @@ private struct PreviewWindow: Identifiable {
   }
 
   private func show(_ app: NSRunningApplication, screen: NSScreen) {
-    let owner = AXUIElementCreateApplication(app.processIdentifier)
-    AXUIElementSetMessagingTimeout(owner, 0.15)
-    let handles = attribute(owner, kAXWindowsAttribute) as? [AXUIElement] ?? []
-    windows = handles.filter { attribute($0, kAXRoleAttribute) as? String == kAXWindowRole }
-      .map { PreviewWindow(element: $0, title: attribute($0, kAXTitleAttribute) as? String ?? "", frame: bounds($0)) }
-    if preferences.visibleOnly {
-      let visible = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
-        as? [[String: Any]] ?? []).filter {
-          $0[kCGWindowOwnerPID as String] as? pid_t == app.processIdentifier && $0[kCGWindowLayer as String] as? Int == 0
-        }
-      let all = windows
-      windows = all.filter { row in
-        guard attribute(row.element, kAXMinimizedAttribute) as? Bool != true, let frame = row.frame else { return false }
-        return visible.contains { entry in
-          guard let bounds = entry[kCGWindowBounds as String] as? NSDictionary,
-            CGRect(dictionaryRepresentation: bounds) == frame else { return false }
-          let title = entry[kCGWindowName as String] as? String
-          if let title, !title.isEmpty, title != row.title { return false }
-          return all.filter { $0.frame == frame && (title?.isEmpty != false || $0.title == title) }.count == 1
-        }
+    let system = SystemWindow.list(pid: app.processIdentifier, visibleOnly: preferences.visibleOnly)
+    let handles = accessibilityWindows(app.processIdentifier)
+    var elements: [CGWindowID: AXUIElement] = [:]
+    for handle in handles {
+      if let id = WindowServer.number(handle) {
+        elements[id] = handle
+      } else if let frame = bounds(handle) {
+        // Older systems may not expose the AX window number.
+        let title = attribute(handle, kAXTitleAttribute) as? String
+        let matches = system.filter { $0.frame == frame && $0.title == title }
+        if matches.count == 1 { elements[matches[0].id] = handle }
       }
+    }
+    let mayCapture = preferences.thumbnails && CGPreflightScreenCaptureAccess()
+    windows = system.compactMap { window in
+      let element = elements[window.id]
+      let minimized = element.flatMap { attribute($0, kAXMinimizedAttribute) as? Bool } == true
+      if preferences.visibleOnly && (!window.onScreen || minimized) { return nil }
+      let subrole = element.flatMap { attribute($0, kAXSubroleAttribute) as? String }
+      let document = subrole == kAXStandardWindowSubrole || subrole == kAXDialogSubrole
+      let spaces = WindowServer.spaces(window.id)
+      // Fullscreen mirrors can be ordered on every Space alongside the actual document.
+      guard window.layer == 0 || (document && spaces?.count == 1),
+        minimized || (spaces?.isEmpty != true && (WindowServer.ordered(window.id) != false || (app.isHidden && document))),
+        document || (!window.title.isEmpty && window.frame.height >= 64) else { return nil }
+      let key = cacheKey(app.processIdentifier, window.id)
+      let image = mayCapture && window.shareable ? thumbnails.object(forKey: key) : nil
+      return PreviewWindow(id: window.id, element: element,
+        title: element.flatMap { attribute($0, kAXTitleAttribute) as? String } ?? window.title,
+        shareable: window.shareable, image: image)
     }
     if preferences.alphabetical {
       windows.sort { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
@@ -172,11 +225,11 @@ private struct PreviewWindow: Identifiable {
     panel.backgroundColor = .clear
     panel.hasShadow = true
     let origin = Self.panelOrigin(anchor: anchor, size: size, display: screen.frame, area: area)
-    panel.contentView = NSHostingView(rootView: PreviewStrip(plugin: self, app: app))
+    panel.contentView = PreviewHostingView(rootView: PreviewStrip(plugin: self, app: app))
     panel.setFrame(CGRect(origin: origin, size: size), display: true)
     self.panel = panel
     panel.orderFrontRegardless()
-    if preferences.thumbnails && CGPreflightScreenCaptureAccess() {
+    if mayCapture {
       captures = Task { [weak self] in await self?.loadImages(pid: app.processIdentifier) }
     }
   }
@@ -195,17 +248,25 @@ private struct PreviewWindow: Identifiable {
     return origin
   }
 
+  private func cacheKey(_ pid: pid_t, _ id: CGWindowID) -> NSString { "\(pid)/\(id)" as NSString }
+
   private func loadImages(pid: pid_t) async {
     guard let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false),
       !Task.isCancelled else { return }
-    let candidates = content.windows.filter { $0.owningApplication?.processID == pid && $0.windowLayer == 0 }
-    for row in windows {
-      let byTitle = candidates.filter { !row.title.isEmpty && $0.title == row.title }
-      let byFrame = (byTitle.isEmpty ? candidates : byTitle).filter { $0.frame == row.frame }
-      guard let match = byTitle.count == 1 ? byTitle.first : (byFrame.count == 1 ? byFrame.first : nil)
-      else { continue }
+    let candidates = content.windows.filter { $0.owningApplication?.processID == pid }
+    let width = preferences.size.width * 2, height = preferences.size.height * 2
+    for row in windows where row.shareable {
+      guard !Task.isCancelled else { return }
+      guard let match = candidates.first(where: { $0.windowID == row.id }) else { continue }
+      let windowID = row.id
+      let snapshot = await Task.detached(priority: .userInitiated) {
+        WindowServer.thumbnail(windowID, width: width, height: height)
+      }.value
+      guard !Task.isCancelled else { return }
       let image: CGImage?
-      if #available(macOS 14, *) {
+      if let snapshot {
+        image = snapshot
+      } else if #available(macOS 14, *) {
         let config = SCStreamConfiguration()
         let scale = min(1, (preferences.size.width * 2) / max(1, match.frame.width), (preferences.size.height * 2) / max(1, match.frame.height))
         config.width = max(1, Int(match.frame.width * scale))
@@ -216,22 +277,126 @@ private struct PreviewWindow: Identifiable {
         image = CGWindowListCreateImage(.null, .optionIncludingWindow, match.windowID, [.boundsIgnoreFraming, .nominalResolution])
       }
       guard !Task.isCancelled, let index = windows.firstIndex(where: { $0.id == row.id }) else { return }
-      windows[index].image = image
+      if let image {
+        thumbnails.setObject(image, forKey: cacheKey(pid, row.id))
+        windows[index].image = image
+      }
     }
   }
 
   fileprivate func select(_ row: PreviewWindow) {
     guard let app = target else { return }
-    hide()
-    if attribute(row.element, kAXMinimizedAttribute) as? Bool == true {
-      AXUIElementSetAttributeValue(row.element, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+    selection?.cancel()
+    failedWindow = nil
+    selection = Task {
+      let success = await focus(row, app: app)
+      guard !Task.isCancelled, target == app else { return }
+      if success { hide() } else { failedWindow = row.id }
     }
-    app.unhide()
-    app.activate(options: [.activateIgnoringOtherApps])
-    AXUIElementPerformAction(row.element, kAXRaiseAction as CFString)
+  }
+
+  private func focus(_ row: PreviewWindow, app: NSRunningApplication) async -> Bool {
+    let pid = app.processIdentifier
+    let inventory = SystemWindow.list(pid: pid, visibleOnly: false)
+    guard !Task.isCancelled, !app.isTerminated, let live = inventory.first(where: { $0.id == row.id }) else { return false }
+    if app.isHidden { app.unhide() }
+    let started = ProcessInfo.processInfo.systemUptime
+    let pending = selection
+    let input = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown]) { event in
+      if event.timestamp > started { pending?.cancel() }
+    }
+    defer { if let input { NSEvent.removeMonitor(input) } }
+    let owner = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(owner, 0.25)
+    let known = Set(windows.map(\.id))
+    let single = known.count == 1 && !inventory.contains {
+      $0.id != row.id && $0.layer == 0 && !$0.title.isEmpty && $0.frame.height >= 64 && WindowServer.ordered($0.id) == true
+    }
+    let exact = row.element ?? accessibilityWindows(pid).first { WindowServer.number($0) == row.id }
+    if let exact, attribute(exact, kAXMinimizedAttribute) as? Bool == true {
+      AXUIElementSetAttributeValue(exact, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+    }
+
+    var requestedProject = false
+    if !single && app.bundleIdentifier == "com.microsoft.VSCode" {
+      let liveTitles = inventory.filter { known.contains($0.id) }.map(\.title)
+      requestedProject = VSCodeProject.focus(title: live.title, liveTitles: liveTitles, app: app)
+      guard !Task.isCancelled, !app.isTerminated else { return false }
+    }
+    if !requestedProject {
+      // The owner's Window menu can select an off-Space document that AXWindows omits.
+      let menuSelected = !live.onScreen && !single && selectWindowMenuItem(row, owner: owner, inventory: inventory)
+      if single {
+        app.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+      } else if menuSelected {
+        if !app.isActive { app.activate(options: [.activateIgnoringOtherApps]) }
+      } else {
+        if let exact {
+          AXUIElementSetAttributeValue(exact, kAXMainAttribute as CFString, kCFBooleanTrue)
+          AXUIElementPerformAction(exact, kAXRaiseAction as CFString)
+        }
+        _ = WindowServer.raise(row.id, pid: pid)
+      }
+    }
+    for _ in 0..<(requestedProject ? 36 : 12) {
+      guard !Task.isCancelled, !app.isTerminated else { return false }
+      let visible = SystemWindow.list(pid: pid, visibleOnly: true)
+      if visible.contains(where: { $0.id == row.id }) {
+        if app.isActive, let focused = attribute(owner, kAXFocusedWindowAttribute),
+          CFGetTypeID(focused) == AXUIElementGetTypeID(), let id = WindowServer.number(focused as! AXUIElement) {
+          if id == row.id { return true }
+        } else if app.isActive, visible.first(where: { known.contains($0.id) })?.id == row.id {
+          return true
+        }
+        if !requestedProject {
+          if let window = exact ?? accessibilityWindows(pid).first(where: { WindowServer.number($0) == row.id }) {
+            AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue)
+            AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+          }
+          _ = WindowServer.raise(row.id, pid: pid)
+        }
+      }
+      try? await Task.sleep(for: .milliseconds(85))
+    }
+    return false
+  }
+
+  private func selectWindowMenuItem(_ row: PreviewWindow, owner: AXUIElement, inventory: [SystemWindow]) -> Bool {
+    func children(_ element: AXUIElement) -> [AXUIElement] {
+      attribute(element, kAXChildrenAttribute) as? [AXUIElement] ?? []
+    }
+    guard let bar = attribute(owner, kAXMenuBarAttribute), CFGetTypeID(bar) == AXUIElementGetTypeID() else { return false }
+    let nativeName = Bundle(for: NSApplication.self).localizedString(forKey: "Window", value: "Window", table: "MenuCommands")
+    let names = [nativeName, "Window", "窗口", "视窗", "視窗", "ウインドウ", "Fenster", "Fenêtre"]
+    guard let item = children(bar as! AXUIElement).first(where: { names.contains(attribute($0, kAXTitleAttribute) as? String ?? "") }),
+      let menu = children(item).first else { return false }
+    let items = children(menu)
+    for entry in items {
+      if let linked = attribute(entry, kAXMenuItemPrimaryUIElementAttribute),
+        CFGetTypeID(linked) == AXUIElementGetTypeID(), WindowServer.number(linked as! AXUIElement) == row.id {
+        return AXUIElementPerformAction(entry, kAXPressAction as CFString) == .success
+      }
+    }
+    // AppKit appends document entries after a separator. Avoid ordinary commands and ambiguous titles.
+    let docs = inventory.filter { !$0.title.isEmpty && $0.frame.height >= 64 && WindowServer.ordered($0.id) != false }
+    guard let title = docs.first(where: { $0.id == row.id })?.title,
+      docs.filter({ $0.title == title }).count == 1,
+      let separator = items.lastIndex(where: {
+        (attribute($0, kAXTitleAttribute) as? String ?? "").isEmpty && children($0).isEmpty
+      }) else { return false }
+    let section = items.suffix(from: items.index(after: separator))
+    let titles = Set(docs.map(\.title))
+    let entries = section.map { attribute($0, kAXTitleAttribute) as? String ?? "" }
+    guard entries.allSatisfy(titles.contains), entries.filter({ $0 == title }).count == 1,
+      let index = entries.firstIndex(of: title) else { return false }
+    return AXUIElementPerformAction(section[section.startIndex + index], kAXPressAction as CFString) == .success
   }
 
   public func page(command: String?) -> AnyView { AnyView(PreviewSettings(plugin: self)) }
+}
+
+private final class PreviewHostingView: NSHostingView<PreviewStrip> {
+  override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
 private struct PreviewStrip: View {
@@ -251,7 +416,7 @@ private struct PreviewStrip: View {
                   Image(nsImage: icon).resizable().scaledToFit().frame(width: 36, height: 36)
                 }
               }.frame(width: plugin.preferences.size.width, height: plugin.preferences.size.height)
-              Text(row.title.isEmpty ? (app.localizedName ?? "窗口") : row.title)
+              Text(plugin.failedWindow == row.id ? "未能切换到此窗口" : (row.title.isEmpty ? (app.localizedName ?? "窗口") : row.title))
                 .font(.caption).lineLimit(1).frame(width: plugin.preferences.size.width - 4)
             }.contentShape(Rectangle())
           }.buttonStyle(.plain)
