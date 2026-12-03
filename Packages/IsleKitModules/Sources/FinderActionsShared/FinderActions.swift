@@ -35,14 +35,34 @@ public enum FinderAction: String, CaseIterable, Sendable {
   }
 }
 
-public enum FinderPreferences {
-  public static var defaults: UserDefaults {
-    UserDefaults(suiteName: "group.io.github.subsequence-cpu.IsleKit")!
-  }
+public struct FinderPreferences: Sendable {
+  private static var domain: CFString { "io.github.subsequence-cpu.IsleKit.finder-settings" as CFString }
+  private static var key: CFString { "configuration" as CFString }
   public static let notification = Notification.Name(
     "io.github.subsequence-cpu.IsleKit.finder.changed")
-  public static var folders: [String] { defaults.stringArray(forKey: "folders") ?? [] }
-  public static func allows(_ path: URL) -> Bool {
+  public var enabled: Bool
+  public var folders: [String]
+
+  public init(enabled: Bool = false, folders: [String] = []) {
+    self.enabled = enabled
+    self.folders = folders
+  }
+
+  public static func load() -> Self? {
+    CFPreferencesAppSynchronize(domain)
+    guard let values = CFPreferencesCopyAppValue(key, domain) as? [String: Any],
+      let enabled = values["enabled"] as? Bool, let folders = values["folders"] as? [String]
+    else { return nil }
+    return Self(enabled: enabled, folders: folders)
+  }
+
+  public func save() throws {
+    let values: [String: Any] = ["enabled": enabled, "folders": folders]
+    CFPreferencesSetAppValue(Self.key, values as CFDictionary, Self.domain)
+    guard CFPreferencesAppSynchronize(Self.domain) else { throw CocoaError(.fileWriteUnknown) }
+  }
+
+  public func allows(_ path: URL) -> Bool {
     let target = path.resolvingSymlinksInPath().standardizedFileURL.path
     return folders.contains { folder in
       let root = URL(fileURLWithPath: folder).resolvingSymlinksInPath().standardizedFileURL.path

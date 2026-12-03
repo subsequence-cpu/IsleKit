@@ -4,26 +4,42 @@ import PluginKit
 import SwiftUI
 
 @MainActor public final class FinderActions: ObservableObject, IslandPlugin {
-  public init() {}
+  public init() {
+    if let saved = FinderPreferences.load() {
+      settings = saved
+    } else {
+      let legacy = UserDefaults(suiteName: "group.io.github.subsequence-cpu.IsleKit")
+      settings = FinderPreferences(folders: legacy?.stringArray(forKey: "folders") ?? [])
+    }
+  }
   public let id = "finder-actions", title = "Finder 扩展", icon = "folder",
     summary = "为所选目录添加新建文件、重命名与编辑器菜单。"
-  @Published var folders = FinderPreferences.folders
+  @Published private(set) var settings: FinderPreferences
+  @Published private(set) var saveError: String?
+
   public func setEnabled(_ enabled: Bool) {
-    FinderPreferences.defaults.set(enabled, forKey: "enabled")
-    notify()
+    save(FinderPreferences(enabled: enabled, folders: settings.folders))
   }
-  func save() {
-    FinderPreferences.defaults.set(folders, forKey: "folders")
-    notify()
+
+  func setFolders(_ folders: [String]) {
+    save(FinderPreferences(enabled: settings.enabled, folders: folders))
   }
-  private func notify() {
-    FinderPreferences.defaults.synchronize()
-    DistributedNotificationCenter.default().post(name: FinderPreferences.notification, object: nil)
+
+  private func save(_ newSettings: FinderPreferences) {
+    do {
+      try newSettings.save()
+      settings = newSettings
+      saveError = nil
+      DistributedNotificationCenter.default().postNotificationName(
+        FinderPreferences.notification, object: nil, userInfo: nil, deliverImmediately: true)
+    } catch {
+      saveError = "无法保存 Finder 扩展设置：\(error.localizedDescription)"
+    }
   }
   public func handle(_ url: URL) {
-    guard FinderPreferences.defaults.bool(forKey: "enabled"),
+    guard settings.enabled,
       let (action, paths) = FinderAction.parse(url),
-      paths.allSatisfy(FinderPreferences.allows), let first = paths.first
+      paths.allSatisfy(settings.allows), let first = paths.first
     else { return }
     NSApp.activate(ignoringOtherApps: true)
     do {
@@ -75,14 +91,13 @@ private struct FinderPage: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
       Text("访达菜单目录").font(.headline)
-      ForEach(model.folders, id: \.self) { folder in
+      ForEach(model.settings.folders, id: \.self) { folder in
         HStack {
           Image(systemName: "folder")
           Text(folder)
           Spacer()
           Button("移除") {
-            model.folders.removeAll { $0 == folder }
-            model.save()
+            model.setFolders(model.settings.folders.filter { $0 != folder })
           }
         }
       }
@@ -91,13 +106,13 @@ private struct FinderPage: View {
           let panel = NSOpenPanel()
           panel.canChooseFiles = false
           panel.canChooseDirectories = true
-          if panel.runModal() == .OK, let url = panel.url, !model.folders.contains(url.path) {
-            model.folders.append(url.path)
-            model.save()
+          if panel.runModal() == .OK, let url = panel.url, !model.settings.folders.contains(url.path) {
+            model.setFolders(model.settings.folders + [url.path])
           }
         }
         Button("管理系统扩展…") { FIFinderSyncController.showExtensionManagementInterface() }
       }
+      if let error = model.saveError { Text(error).foregroundStyle(.secondary) }
     }.padding(20).frame(maxWidth: .infinity, alignment: .leading).background(
       .background, in: RoundedRectangle(cornerRadius: 16))
   }

@@ -59,7 +59,7 @@ SIGN_IDENTITY=- make run
 | --- | --- |
 | [App](App/) | SwiftUI 主窗口、启动台、菜单栏与全局快捷键 |
 | [Packages/IsleKitModules](Packages/IsleKitModules/) | 插件协议、共用样式、五个内置插件及原生依赖 |
-| [Extensions/IsleKitFinderSync](Extensions/IsleKitFinderSync/) | Finder Sync 扩展，与主应用通过 App Group 共享设置 |
+| [Extensions/IsleKitFinderSync](Extensions/IsleKitFinderSync/) | Finder Sync 扩展，只读访问主应用保存的 Finder 专用设置 |
 | [Services/ClipboardKey](Services/ClipboardKey/) | 剪贴板钥匙串服务 |
 | [scripts](scripts/) | 构建应用、嵌入服务与本地签名 |
 
